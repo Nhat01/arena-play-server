@@ -1,0 +1,41 @@
+# Render Blueprint cho backend (đặt ở root repo server).
+# Render Dashboard -> New -> Blueprint -> chọn repo -> Render đọc file này.
+# Nếu dùng monorepo: đặt file ở root repo, hoặc tạo Web Service thủ công
+# và đặt Root Directory = server.
+services:
+  - type: web
+    name: game-online-server
+    runtime: docker
+    plan: free
+    # Nếu Render báo free plan không có ở Singapore, đổi thành oregon/frankfurt.
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    maxShutdownDelaySeconds: 60
+    autoDeployTrigger: commit
+    envVars:
+      # Secret: Render sẽ hỏi giá trị khi tạo Blueprint, không lưu trong git.
+      - key: ADMIN_SECRET
+        sync: false
+      - key: AUTH_SECRET
+        sync: false
+      - key: CLIENT_ORIGIN
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: DATABASE_SSL
+        value: "true"
+      - key: QUICK_LOGIN
+        value: "true"
+      # Free instance chỉ 0.1 CPU / 512 MB: giữ tải vừa phải.
+      - key: MAX_PLAYERS
+        value: "150"
+      - key: MAX_ROOMS
+        value: "1"
+      # Free chỉ có 5 GB băng thông/tháng. Nếu chạy phòng đông, bật thêm 2 biến
+      # dưới đây để giảm payload leaderboard (mỗi tick gửi cho mọi người):
+      # - key: TICK_MS
+      #   value: "2000"
+      # - key: TOP_N
+      #   value: "10"

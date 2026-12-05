@@ -4,7 +4,7 @@ Backend Node.js + Socket.IO cho game thi đấu theo vòng, mỗi phòng ~200 ng
 
 ```
 game-online/
-  server/              <- backend (deploy lên Northflank)
+  server/              <- backend (deploy lên Render)
     src/
       index.js         Socket.IO + HTTP /health, xác thực admin, giới hạn tần suất
       room.js          Máy trạng thái phòng (lobby → countdown → playing → result → final)
@@ -28,16 +28,16 @@ npm test                                              # unit test
 node scripts/loadtest.js --bots 200 --secret abc12345 # test tải
 ```
 
-## Triển khai production (Vercel + Northflank + PostgreSQL)
+## Triển khai production (Vercel + Render + PostgreSQL)
 
-Kiến trúc: frontend tĩnh trên **Vercel** → kết nối WebSocket tới backend **Northflank** → lưu **PostgreSQL** (Northflank addon hoặc Neon). Backend chỉ chạy **1 instance** vì state phòng nằm trong RAM; PostgreSQL dùng để khôi phục sau restart.
+Kiến trúc: frontend tĩnh trên **Vercel** → kết nối WebSocket tới backend **Render** → lưu **PostgreSQL** (Neon, hoặc Render Postgres nếu chấp nhận giới hạn). Backend chỉ chạy **1 instance** vì state phòng nằm trong RAM; PostgreSQL dùng để khôi phục sau restart.
 
 ### 0. Chuẩn bị repo
 
 Có 2 cách:
 
 - **Khuyến nghị: 2 repo riêng** — `game-online-server` (nội dung thư mục `server/`) và `game-online-frontend` (nội dung thư mục `frontend/`).
-- **Monorepo**: 1 repo gồm `server/` + `frontend/`; khi cấu hình Vercel/Northflank chọn đúng Root Directory / build context.
+- **Monorepo**: 1 repo gồm `server/` + `frontend/`; khi cấu hình Vercel/Render chọn đúng Root Directory / build context.
 
 ```bash
 cd "C:\My Project\game-online\server"
@@ -49,57 +49,62 @@ git push -u origin main
 
 Làm tương tự cho frontend. Nhớ commit `package-lock.json` (Dockerfile dùng `npm ci`).
 
-### 1. PostgreSQL: Northflank addon (khuyến nghị) hoặc Neon
+### 1. PostgreSQL: Neon (khuyến nghị) hoặc Render Postgres
 
 Cả hai đều là Postgres chuẩn; đổi nhà cung cấp chỉ cần đổi `DATABASE_URL` (và `DATABASE_SSL`).
 
-**Cách A — Northflank addon (gọn nhất, cùng project với backend):**
+**Cách A — Neon (khuyến nghị khi backend ở Render):**
 
-1. Trong project Northflank → **Add addon → PostgreSQL** (14–18), chọn cùng region với service.
-2. Cấu hình nhỏ nhất đủ dùng: ~0.1 vCPU / 256 MB RAM / 10 GB disk (nằm trong $20 credit Sandbox).
-3. Copy **internal connection string** (private network), không cần bật public access.
-4. Đặt `DATABASE_URL` = chuỗi đó. Nếu addon bật TLS hoặc chuỗi có `sslmode=require` → đặt `DATABASE_SSL=true`.
-5. Bật backup schedule (hourly/daily) + retention; theo dõi credit $20/tháng.
-6. Không cần tạo bảng: server tự chạy schema khi khởi động (`src/db/pg.js`).
-
-**Cách B — Neon:**
-
-1. Tạo project tại neon.tech, chọn region gần server (vd Singapore).
+1. Tạo project tại neon.tech, chọn region gần server Render (vd Singapore).
 2. Copy **pooled connection string**:
    `postgresql://<user>:<pass>@ep-xxx-pooler.<region>.aws.neon.tech/neondb?sslmode=require`
 3. Đặt `DATABASE_SSL=true`.
 4. Neon free: 1 GB/project (tối đa 20 GB/tài khoản), 100 CU-hours, tự ngủ sau 5 phút không truy vấn. App này ghi snapshot mỗi 5s khi có phòng nên gần như không ngủ; khi không có phòng thì ngủ là bình thường.
-5. Không cần tạo bảng: server tự chạy schema.
+5. Không cần tạo bảng: server tự chạy schema khi khởi động (`src/db/pg.js`).
 
-> Dữ liệu của app chỉ gồm user, kết quả vòng và snapshot JSON của phòng → rất nhỏ (thường < 100 MB cho nhiều giải), nên 1 GB của Neon là đủ. Khác biệt thực sự: Northflank always-on + private network + chung nhà cung cấp; Neon có PITR 6h, branching và tách biệt vòng đời DB.
+**Cách B — Render Postgres (chỉ khi chấp nhận giới hạn):**
 
-### 2. Northflank (backend)
+- Free chỉ **1 GB**, **hết hạn sau 30 ngày** (có 14 ngày gia hạn để nâng cấp trước khi bị xoá), không backup, không connection pooling.
+- Nếu dùng: **New → Postgres → Free**, cùng region với web service; copy **Internal Database URL** và đặt `DATABASE_SSL=true` (thử `false` nếu URL nội bộ không yêu cầu TLS).
+- Không khuyến nghị cho giải kéo dài quá 30 ngày.
 
-1. Đăng nhập Northflank → **Create project**.
-2. **Add service → Combined service** (build + deploy) → kết nối GitHub → chọn repo backend.
-3. Build:
-   - Nếu repo riêng: Build type **Dockerfile**, context `/`, Dockerfile `/Dockerfile`.
-   - Nếu monorepo: context `/server`, Dockerfile `/server/Dockerfile`.
-4. Networking:
-   - Port **3000**, protocol **HTTP**, bật **Public** (WebSocket dùng chung port này).
-   - Health check: HTTP GET `/health`.
-5. Runtime variables:
+> Dữ liệu của app chỉ gồm user, kết quả vòng và snapshot JSON của phòng → rất nhỏ (thường < 100 MB cho nhiều giải), nên 1 GB là đủ. Điểm khác biệt chính: Neon có PITR 6h, branching và không bị xoá sau 30 ngày; Render Postgres tiện vì cùng nhà cung cấp nhưng có hạn 30 ngày.
+
+### 2. Render (backend)
+
+**Cách nhanh — Blueprint:** repo backend đã có `render.yaml`.
+
+1. Render → **New → Blueprint** → kết nối GitHub → chọn repo backend.
+2. Render đọc `render.yaml`, hỏi giá trị các biến `sync: false` (`ADMIN_SECRET`, `AUTH_SECRET`, `CLIENT_ORIGIN`, `DATABASE_URL`).
+3. Deploy.
+
+**Cách thủ công:**
+
+1. Render → **New → Web Service** → kết nối GitHub → chọn repo backend.
+2. Cấu hình:
+   - Runtime: **Docker** (dùng `Dockerfile` có sẵn), hoặc **Node** với Build `npm ci`, Start `npm start`.
+   - Monorepo: **Root Directory** = `server`.
+   - Instance type: **Free** (0.1 CPU / 512 MB).
+   - Region: **Singapore** (gần Việt Nam) nếu có.
+   - Health Check Path: `/health`.
+3. Environment variables:
 
    | Biến | Giá trị |
    |---|---|
-   | `PORT` | `3000` |
    | `ADMIN_SECRET` | chuỗi random dài (mật khẩu đăng nhập admin) |
    | `AUTH_SECRET` | chuỗi random khác (ký token người chơi) |
    | `CLIENT_ORIGIN` | `https://<app>.vercel.app` (nhiều domain ngăn cách bởi dấu phẩy) |
-   | `DATABASE_URL` | connection string PostgreSQL (Northflank addon hoặc Neon) |
+   | `DATABASE_URL` | connection string PostgreSQL (Neon hoặc Render Postgres) |
    | `DATABASE_SSL` | `true` nếu DB yêu cầu TLS (Neon: luôn `true`) |
    | `GOOGLE_CLIENT_ID` | (tuỳ chọn) |
    | `ADMIN_EMAILS` | (tuỳ chọn) email Google được làm admin |
    | `QUICK_LOGIN` | `true`, hoặc `false` nếu chỉ cho đăng nhập Google |
+   | `MAX_PLAYERS` | `150` (free instance yếu; giảm nếu cần) |
+   | `MAX_ROOMS` | `1` |
 
-6. **Instances = 1**. Không bật autoscale/nhiều replica (state phòng trong RAM).
-7. Deploy, xem log: phải thấy `[db] Da ket noi PostgreSQL va kiem tra schema.` và server listen thành công.
-8. Copy public URL (dạng `https://<service>-<project>.code.run`).
+   Render tự đặt `PORT`; app đã đọc `process.env.PORT` và bind `0.0.0.0`, không cần đặt.
+4. Deploy, xem log: phải thấy `[db] Da ket noi PostgreSQL va kiem tra schema.` và server listen thành công.
+5. Copy URL dạng `https://<service>.onrender.com`.
 
 Tạo secret nhanh:
 
@@ -107,22 +112,40 @@ Tạo secret nhanh:
 node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
 ```
 
+**Lưu ý free tier Render:**
+
+- Service **ngủ sau 15 phút** không có HTTP request hoặc WebSocket message. Lần wake mất ~**1 phút** theo tài liệu Render; thực tế thường **30–90 giây**, có thể ~2 phút nếu image/DB còn nguội. Trong lúc wake, trình duyệt thấy trang loading của Render; Socket.IO client tự retry mỗi 0.8–4 giây nên sẽ tự kết nối lại. Neon ngủ sau 5 phút, query đầu tiên đánh thức trong vài giây.
+- **750 instance hours/tháng là của cả workspace/tài khoản, dùng chung cho mọi free service.** Service đang ngủ không tính giờ. Nếu đã có 1 service khác ping 24/7 (~720–744h), service game chỉ còn ~6–30h/tháng — **không đủ chạy 24/7**, nhưng đủ cho vài buổi thi đấu nếu chỉ bật lúc chơi. Dùng **tài khoản Render khác** cho backend game thì có 750h riêng; một service chạy 24/7 vẫn vừa (~730–744h), nhưng đừng tạo thêm free service thứ hai trong tài khoản đó.
+- **Cách tiết kiệm nhất khi đã có service khác:** để backend game ngủ; trước giờ chơi 2–3 phút gọi `/health` để đánh thức; hết buổi để tự ngủ. Mỗi buổi 2h chỉ tốn ~2.25h. Đừng gắn monitor 24/7 cho cả hai service.
+- Nếu cần **always-on free**: xem mục **7. Chống cold start & phương án thay thế** (Suga Free).
+- **Không dùng Render Postgres free cho lâu dài** vì hết hạn sau 30 ngày; dùng Neon.
+- Free service có thể bị restart bất kỳ lúc nào; state phòng khôi phục từ PostgreSQL.
+- 0.1 CPU / 512 MB: nên giữ `MAX_PLAYERS` ~100–150, `MAX_ROOMS` 1. Giải lớn hơn nên nâng paid ($7/tháng).
+- **Băng thông free chỉ 5 GB/tháng.** Leaderboard được broadcast mỗi `TICK_MS` tới mọi người chơi, nên phòng 100–150 người có thể dùng ~0.5–2 GB/giờ. Nếu cần tiết kiệm: đặt `TICK_MS=2000` hoặc `3000`, `TOP_N=10`, giảm `MAX_PLAYERS`, hoặc nâng workspace.
+- Muốn tránh cold start trước giờ thi đấu: chạy `node scripts/wake.js https://<service>.onrender.com 600` trong lúc chơi (ping 10 phút/lần), hoặc dùng UptimeRobot/cron-job.org. Chỉ bật monitor trong khung giờ chơi để không vượt 750h.
+- Không bật scaling >1 instance (state phòng trong RAM).
+- Test tải trước khi mở giải:
+
+  ```bash
+  node scripts/loadtest.js --url https://<service>.onrender.com --bots 100 --secret <ADMIN_SECRET>
+  ```
+
 ### 3. Vercel (frontend)
 
 1. **Add New → Project** → import repo frontend.
 2. Framework preset **Vite**; Root Directory `./` (hoặc `frontend` nếu monorepo).
 3. Build Command `npm run build`, Output Directory `dist`.
 4. Environment Variables (Production + Preview):
-   - `VITE_SERVER_URL` = public URL Northflank (không có dấu `/` cuối)
+   - `VITE_SERVER_URL` = public URL Render, vd `https://game-online-server.onrender.com` (không có dấu `/` cuối)
    - `VITE_ADMIN_PATH` = (tuỳ chọn) đường dẫn admin, mặc định `/host-portal-k9x2`
 5. Deploy. `vercel.json` đã cấu hình SPA rewrite.
-6. Gắn custom domain nếu có, rồi thêm domain đó vào `CLIENT_ORIGIN` bên Northflank.
+6. Gắn custom domain nếu có, rồi thêm domain đó vào `CLIENT_ORIGIN` bên Render.
 
 > `VITE_*` được nhúng lúc build. Đổi biến → phải **Redeploy**.
 
 ### 4. Nối hai bên & kiểm tra
 
-1. Mở `https://<backend>/health` → `{"ok":true,...}`.
+1. Mở `https://<backend>/health` → `{"ok":true,...}`. Lần đầu có thể đợi ~1 phút nếu service đang ngủ.
 2. Mở frontend → badge kết nối xanh.
 3. Vào `https://<frontend>/host-portal-k9x2` → đăng nhập bằng `ADMIN_SECRET`.
 4. Tạo phòng, mở tab/điện thoại khác vào bằng mã phòng.
@@ -132,7 +155,7 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
 
 - Google Cloud Console → Credentials → OAuth Client ID (Web).
 - **Authorized JavaScript origins**: `https://<frontend-domain>` (và `http://localhost:5173` khi dev).
-- Đặt `GOOGLE_CLIENT_ID` ở Northflank; `ADMIN_EMAILS` nếu muốn email đó vào admin.
+- Đặt `GOOGLE_CLIENT_ID` ở Render; `ADMIN_EMAILS` nếu muốn email đó vào admin.
 - Không cần biến Google ở frontend: client ID được server gửi qua socket.
 
 ### 6. Lỗi thường gặp
@@ -140,19 +163,65 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
 | Triệu chứng | Nguyên nhân / cách sửa |
 |---|---|
 | `origin not allowed` / CORS | `CLIENT_ORIGIN` phải đúng scheme + host, không có `/` cuối; thêm cả domain preview nếu test |
-| WebSocket failed | Backend chưa bật Public port/WebSocket; dùng đúng URL `https://`, không dùng IP nội bộ |
+| WebSocket failed | Dùng đúng URL `https://` của Render; không dùng IP nội bộ hay `http://` |
 | Frontend vẫn gọi localhost | Thiếu `VITE_SERVER_URL` hoặc chưa redeploy sau khi thêm |
 | `self signed certificate` | DB bắt buộc SSL (Neon luôn vậy) → `DATABASE_SSL=true` |
 | Mất phòng sau restart | `DATABASE_URL` trống (đang chạy RAM) — kiểm tra log `[db]` |
-| Phòng bị chia đôi | Chạy >1 instance; đặt instances = 1 |
+| Phòng bị chia đôi | Chạy >1 instance; Render free chỉ 1 instance, không bật scaling |
 | Admin 404 | Sai `VITE_ADMIN_PATH`; SPA rewrite đã có trong `vercel.json` |
+| Trang tải ~1 phút lần đầu | Render free đang wake; bật keep-alive ping trước giờ chơi |
+| DB ngừng sau ~30 ngày | Đang dùng Render Postgres free; chuyển sang Neon |
+| Cuối tháng service bị suspend | Hết 750 instance hours hoặc bandwidth; chỉ chạy 1 free service |
+| WebSocket rớt khi deploy | Render thay instance; client tự reconnect sau vài giây |
 
-### 7. Lưu ý vận hành
+### 7. Chống cold start & phương án thay thế
+
+**Hiểu đúng giới hạn Render:** 750 giờ/tháng là của **workspace**, không phải mỗi service. Nếu đã có service khác ping 24/7, backend game không thể always-on miễn phí. Nhưng service **ngủ không tính giờ**, nên vẫn có thể giữ backend game trên Render và chỉ đánh thức trước mỗi buổi chơi:
+
+```bash
+# Chạy trên máy admin trong lúc chơi; Ctrl+C khi hết buổi.
+node scripts/wake.js https://<service>.onrender.com 600
+```
+
+Mỗi buổi 2 giờ tốn ~2.25 giờ (2h chơi + 15 phút trước/sau). Với ~6–30 giờ còn lại (tùy tháng 30 hay 31 ngày), đủ khoảng 2–13 buổi/tháng. Nếu chơi nhiều hơn, chọn một trong các phương án dưới.
+
+| Phương án | Always-on? | Tài nguyên | WebSocket | Region gần VN | Thẻ | Ghi chú |
+|---|---|---|---|---|---|---|
+| **Render Free** | Không (ngủ 15') | 0.1 CPU / 512 MB | Có | Singapore | Không | 750h dùng chung; chỉ bật lúc chơi |
+| **Render Starter** | Có | 0.5 CPU / 512 MB | Có | Singapore | Có | ~$7/tháng; ổn định nhất, không tính giờ free |
+| **Suga Free** | Có | 0.1 CPU / 256 MB | Có | Sydney | Không | 5 Mbit/s, 1 project; đã test 150 bot |
+| **Back4app Free** | Không | 0.25 CPU / 256 MB | Có | US | Không | **URL/container bị xoá sau 60 phút** từ lúc deploy |
+| **Back4app Shared** | Có | 0.5 CPU / 512 MB | Có | US | Có | ~$5/tháng; URL vĩnh viễn |
+| **Neon** | DB | 1 GB | — | Singapore | Không | Dùng chung với mọi phương án |
+
+**Khuyến nghị:**
+
+1. **Giữ Render, chỉ bật lúc chơi** — ít thay đổi nhất, vẫn 512 MB và Singapore. Dùng `scripts/wake.js` hoặc UptimeRobot bật trước 2–3 phút.
+2. **Cần always-on miễn phí → Suga Free.** Đã test thực tế trong Docker giới hạn 0.1 CPU / 256 MB: 150 bot vào phòng, 2 vòng, không lỗi; RAM ~32 MB, CPU chạm ~10% với `TICK_MS=1000`, `TOP_N=20`. Nên đặt `MAX_PLAYERS=120–150`, `MAX_ROOMS=1`, `TICK_MS=1500`, `TOP_N=10` để có headroom.
+   - Region gần VN nhất là **Sydney** (không có Singapore); độ trễ ~100ms.
+   - Free chỉ **1 project / 1 environment**, **5 Mbit/s** egress, log 1 ngày.
+   - Trang pricing ghi Free $0, không cần thẻ; sau khi deploy kiểm tra **Usage/Billing** thấy $0 trước khi dùng cho giải thật.
+3. **Giải thật, cần chắc chắn → Render Starter ~$7/tháng.** Không cold start, 512 MB, Singapore, không bị 750h.
+4. **Nếu service Render cũ nhẹ (bot/API):** chuyển nó sang Suga Free, rồi giữ backend game trên Render 24/7 với keep-alive. Game vẫn ở Singapore/512 MB; service cũ always-on 256 MB.
+5. **Đừng dùng Back4app Free** cho buổi chơi dài hơn 1 giờ: từ 15/09/2026 container free bị xoá sau 60 phút, URL cũng mất; redeploy đổi URL.
+
+> Nếu chuyển sang Suga: tạo service Docker từ repo, chọn region **Asia-Pacific (Sydney)**, port `3000`, public HTTPS, đặt các biến như bảng ở mục 2, và **1 replica**. App đã đọc `process.env.PORT` nên chỉ cần đảm bảo service port là `3000`.
+
+### 8. Lưu ý vận hành
 
 - State phòng trong RAM; PostgreSQL chỉ là snapshot (5s/lần + khi đổi vòng/SIGTERM). Restart sẽ khôi phục phòng đang mở.
-- Gói free Northflank/Neon giới hạn tài nguyên; đặt `MAX_PLAYERS`, `MAX_ROOMS` phù hợp.
+- Gói free Render/Neon giới hạn tài nguyên; đặt `MAX_PLAYERS`, `MAX_ROOMS` phù hợp.
 - Không commit `.env`; chỉ đặt biến trên dashboard.
 - Đổi `AUTH_SECRET` làm refresh token cũ mất hiệu lực; đổi `ADMIN_SECRET` đổi mật khẩu admin (và token nếu chưa tách `AUTH_SECRET`).
+
+### Phụ lục: Northflank (nếu tài khoản không bị yêu cầu thẻ)
+
+1. **Create project** → **Add service → Combined service** → chọn repo backend.
+2. Build **Dockerfile**: context `/`, Dockerfile `/Dockerfile` (monorepo: context `/server`).
+3. Networking: port `3000`, protocol **HTTP**, bật **Public**; health check `/health`.
+4. Env giống bảng ở mục 2 (không cần đặt `PORT` nếu dùng 3000).
+5. **Instances = 1** (state phòng trong RAM).
+6. URL dạng `https://<service>-<project>.code.run`.
 
 ## Cơ sở dữ liệu (PostgreSQL)
 
@@ -332,5 +401,5 @@ export default {
 ## Lưu ý vận hành
 
 - Có Postgres thì restart không mất state (xem mục Cơ sở dữ liệu). Không có thì state chỉ nằm trong RAM. Vẫn nên dùng `admin:export` (CSV) để lưu bản sao kết quả.
-- Gói free của Northflank không dành cho production; chỉ nên chạy 1 instance. Nhiều phòng chạy chung 1 tiến trình nên tổng số người của mọi phòng mới là thứ chiếm tài nguyên.
+- Gói free của Render/Neon không dành cho production; chỉ nên chạy 1 instance. Nhiều phòng chạy chung 1 tiến trình nên tổng số người của mọi phòng mới là thứ chiếm tài nguyên.
 - Chỉ dùng WebSocket (không polling), nên mọi client phải dùng `transports: ['websocket']`.
