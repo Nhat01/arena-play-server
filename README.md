@@ -11,7 +11,7 @@ game-online/
       auth.js          Đăng nhập Google (xác thực ID token) + đăng nhập nhanh tên/email/SĐT
       db/              PostgreSQL (pg.js) + bản RAM (memory.js) dùng khi chưa có DATABASE_URL
       config.js        Biến môi trường
-      games/           Mỗi vòng là 1 plugin (19 game, tự động nạp từ thư mục này)
+      games/           Mỗi vòng là 1 plugin (21 game, tự động nạp từ thư mục này)
       shared/rng.js    RNG theo seed (copy sang frontend để cùng sinh 1 màn chơi)
     test/              Unit test cho Room (chạy không cần mạng)
     scripts/loadtest.js  Giả lập 200 bot + admin
@@ -28,16 +28,131 @@ npm test                                              # unit test
 node scripts/loadtest.js --bots 200 --secret abc12345 # test tải
 ```
 
-## Deploy lên Northflank
+## Triển khai production (Vercel + Northflank + PostgreSQL)
 
-1. Đẩy thư mục dự án lên GitHub (chạy `npm install` trước để sinh `package-lock.json` rồi commit).
-2. Northflank → tạo Project → **Add service → Combined service** → chọn repo.
-3. Build: **Dockerfile**, build context `/server`, Dockerfile path `/server/Dockerfile`.
-4. Networking: port `3000`, protocol **HTTP**, bật **Public**.
-5. Tạo **addon PostgreSQL** (gói Sandbox cho 1 addon) và gắn chuỗi kết nối vào service dưới tên `DATABASE_URL`. Bảng được tạo tự động khi server khởi động.
-6. Runtime variables: `ADMIN_SECRET` (bắt buộc), `CLIENT_ORIGIN` (vd `https://ten-app.vercel.app`), `DATABASE_URL`, `GOOGLE_CLIENT_ID` (nếu dùng Google). Nếu nhà cung cấp yêu cầu SSL, thêm `DATABASE_SSL=true`.
-7. Health check (HTTP) path `/health`, **instances = 1** (state nằm trong RAM).
-8. Frontend Vercel: `VITE_SERVER_URL=https://<url-code.run-cua-service>`.
+Kiến trúc: frontend tĩnh trên **Vercel** → kết nối WebSocket tới backend **Northflank** → lưu **PostgreSQL** (Northflank addon hoặc Neon). Backend chỉ chạy **1 instance** vì state phòng nằm trong RAM; PostgreSQL dùng để khôi phục sau restart.
+
+### 0. Chuẩn bị repo
+
+Có 2 cách:
+
+- **Khuyến nghị: 2 repo riêng** — `game-online-server` (nội dung thư mục `server/`) và `game-online-frontend` (nội dung thư mục `frontend/`).
+- **Monorepo**: 1 repo gồm `server/` + `frontend/`; khi cấu hình Vercel/Northflank chọn đúng Root Directory / build context.
+
+```bash
+cd "C:\My Project\game-online\server"
+git init && git add . && git commit -m "server"
+git branch -M main
+git remote add origin https://github.com/<ban>/game-online-server.git
+git push -u origin main
+```
+
+Làm tương tự cho frontend. Nhớ commit `package-lock.json` (Dockerfile dùng `npm ci`).
+
+### 1. PostgreSQL: Northflank addon (khuyến nghị) hoặc Neon
+
+Cả hai đều là Postgres chuẩn; đổi nhà cung cấp chỉ cần đổi `DATABASE_URL` (và `DATABASE_SSL`).
+
+**Cách A — Northflank addon (gọn nhất, cùng project với backend):**
+
+1. Trong project Northflank → **Add addon → PostgreSQL** (14–18), chọn cùng region với service.
+2. Cấu hình nhỏ nhất đủ dùng: ~0.1 vCPU / 256 MB RAM / 10 GB disk (nằm trong $20 credit Sandbox).
+3. Copy **internal connection string** (private network), không cần bật public access.
+4. Đặt `DATABASE_URL` = chuỗi đó. Nếu addon bật TLS hoặc chuỗi có `sslmode=require` → đặt `DATABASE_SSL=true`.
+5. Bật backup schedule (hourly/daily) + retention; theo dõi credit $20/tháng.
+6. Không cần tạo bảng: server tự chạy schema khi khởi động (`src/db/pg.js`).
+
+**Cách B — Neon:**
+
+1. Tạo project tại neon.tech, chọn region gần server (vd Singapore).
+2. Copy **pooled connection string**:
+   `postgresql://<user>:<pass>@ep-xxx-pooler.<region>.aws.neon.tech/neondb?sslmode=require`
+3. Đặt `DATABASE_SSL=true`.
+4. Neon free: 1 GB/project (tối đa 20 GB/tài khoản), 100 CU-hours, tự ngủ sau 5 phút không truy vấn. App này ghi snapshot mỗi 5s khi có phòng nên gần như không ngủ; khi không có phòng thì ngủ là bình thường.
+5. Không cần tạo bảng: server tự chạy schema.
+
+> Dữ liệu của app chỉ gồm user, kết quả vòng và snapshot JSON của phòng → rất nhỏ (thường < 100 MB cho nhiều giải), nên 1 GB của Neon là đủ. Khác biệt thực sự: Northflank always-on + private network + chung nhà cung cấp; Neon có PITR 6h, branching và tách biệt vòng đời DB.
+
+### 2. Northflank (backend)
+
+1. Đăng nhập Northflank → **Create project**.
+2. **Add service → Combined service** (build + deploy) → kết nối GitHub → chọn repo backend.
+3. Build:
+   - Nếu repo riêng: Build type **Dockerfile**, context `/`, Dockerfile `/Dockerfile`.
+   - Nếu monorepo: context `/server`, Dockerfile `/server/Dockerfile`.
+4. Networking:
+   - Port **3000**, protocol **HTTP**, bật **Public** (WebSocket dùng chung port này).
+   - Health check: HTTP GET `/health`.
+5. Runtime variables:
+
+   | Biến | Giá trị |
+   |---|---|
+   | `PORT` | `3000` |
+   | `ADMIN_SECRET` | chuỗi random dài (mật khẩu đăng nhập admin) |
+   | `AUTH_SECRET` | chuỗi random khác (ký token người chơi) |
+   | `CLIENT_ORIGIN` | `https://<app>.vercel.app` (nhiều domain ngăn cách bởi dấu phẩy) |
+   | `DATABASE_URL` | connection string PostgreSQL (Northflank addon hoặc Neon) |
+   | `DATABASE_SSL` | `true` nếu DB yêu cầu TLS (Neon: luôn `true`) |
+   | `GOOGLE_CLIENT_ID` | (tuỳ chọn) |
+   | `ADMIN_EMAILS` | (tuỳ chọn) email Google được làm admin |
+   | `QUICK_LOGIN` | `true`, hoặc `false` nếu chỉ cho đăng nhập Google |
+
+6. **Instances = 1**. Không bật autoscale/nhiều replica (state phòng trong RAM).
+7. Deploy, xem log: phải thấy `[db] Da ket noi PostgreSQL va kiem tra schema.` và server listen thành công.
+8. Copy public URL (dạng `https://<service>-<project>.code.run`).
+
+Tạo secret nhanh:
+
+```bash
+node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
+```
+
+### 3. Vercel (frontend)
+
+1. **Add New → Project** → import repo frontend.
+2. Framework preset **Vite**; Root Directory `./` (hoặc `frontend` nếu monorepo).
+3. Build Command `npm run build`, Output Directory `dist`.
+4. Environment Variables (Production + Preview):
+   - `VITE_SERVER_URL` = public URL Northflank (không có dấu `/` cuối)
+   - `VITE_ADMIN_PATH` = (tuỳ chọn) đường dẫn admin, mặc định `/host-portal-k9x2`
+5. Deploy. `vercel.json` đã cấu hình SPA rewrite.
+6. Gắn custom domain nếu có, rồi thêm domain đó vào `CLIENT_ORIGIN` bên Northflank.
+
+> `VITE_*` được nhúng lúc build. Đổi biến → phải **Redeploy**.
+
+### 4. Nối hai bên & kiểm tra
+
+1. Mở `https://<backend>/health` → `{"ok":true,...}`.
+2. Mở frontend → badge kết nối xanh.
+3. Vào `https://<frontend>/host-portal-k9x2` → đăng nhập bằng `ADMIN_SECRET`.
+4. Tạo phòng, mở tab/điện thoại khác vào bằng mã phòng.
+5. Kiểm tra PostgreSQL: `SELECT count(*) FROM rooms;` (bảng tự tạo).
+
+### 5. Google OAuth (nếu dùng)
+
+- Google Cloud Console → Credentials → OAuth Client ID (Web).
+- **Authorized JavaScript origins**: `https://<frontend-domain>` (và `http://localhost:5173` khi dev).
+- Đặt `GOOGLE_CLIENT_ID` ở Northflank; `ADMIN_EMAILS` nếu muốn email đó vào admin.
+- Không cần biến Google ở frontend: client ID được server gửi qua socket.
+
+### 6. Lỗi thường gặp
+
+| Triệu chứng | Nguyên nhân / cách sửa |
+|---|---|
+| `origin not allowed` / CORS | `CLIENT_ORIGIN` phải đúng scheme + host, không có `/` cuối; thêm cả domain preview nếu test |
+| WebSocket failed | Backend chưa bật Public port/WebSocket; dùng đúng URL `https://`, không dùng IP nội bộ |
+| Frontend vẫn gọi localhost | Thiếu `VITE_SERVER_URL` hoặc chưa redeploy sau khi thêm |
+| `self signed certificate` | DB bắt buộc SSL (Neon luôn vậy) → `DATABASE_SSL=true` |
+| Mất phòng sau restart | `DATABASE_URL` trống (đang chạy RAM) — kiểm tra log `[db]` |
+| Phòng bị chia đôi | Chạy >1 instance; đặt instances = 1 |
+| Admin 404 | Sai `VITE_ADMIN_PATH`; SPA rewrite đã có trong `vercel.json` |
+
+### 7. Lưu ý vận hành
+
+- State phòng trong RAM; PostgreSQL chỉ là snapshot (5s/lần + khi đổi vòng/SIGTERM). Restart sẽ khôi phục phòng đang mở.
+- Gói free Northflank/Neon giới hạn tài nguyên; đặt `MAX_PLAYERS`, `MAX_ROOMS` phù hợp.
+- Không commit `.env`; chỉ đặt biến trên dashboard.
+- Đổi `AUTH_SECRET` làm refresh token cũ mất hiệu lực; đổi `ADMIN_SECRET` đổi mật khẩu admin (và token nếu chưa tách `AUTH_SECRET`).
 
 ## Cơ sở dữ liệu (PostgreSQL)
 
@@ -107,7 +222,7 @@ Admin điều khiển từng bước. Mỗi vòng cấu hình bằng `admin:setR
 | `completion` + `keep: N` | **N người hoàn thành đầu tiên** qua vòng, giữ suất ngay lúc hoàn thành. Đủ suất thì vòng kết thúc sớm (nếu `endWhenFull`). Người không hoàn thành bị loại |
 | `completion`, không `keep` | Ai hoàn thành bài thì qua, ai không hoàn thành thì bị loại |
 
-`completion` chỉ dùng được cho game có khái niệm hoàn thành (hiện là `jigsaw`, `pikachu`; server tự xác định bằng `isComplete()` trong plugin, không tin client). Game như `tetris` dùng `rank`.
+`completion` chỉ dùng được cho game có khái niệm hoàn thành (ví dụ `jigsaw`, `pikachu`, `memorymatch`, `flowfree`; server tự xác định bằng `isComplete()` trong plugin, không tin client). Game không có trạng thái hoàn thành rõ ràng (hoặc admin để trống mục tiêu) dùng `rank`.
 
 - `pointsMode: 'rank'` (mặc định): điểm vòng = 100 cho hạng 1 giảm dần theo thứ hạng; công bằng giữa các game có thang điểm khác nhau. `'raw'`: cộng thẳng điểm thô.
 - Người hoàn thành luôn xếp trên người chưa hoàn thành; hoàn thành trước xếp trước.
@@ -190,6 +305,8 @@ Phần server **không chứa luật chơi** (client tự chạy game), chỉ c�
 `client` là id component bên frontend sẽ chạy, `maxScorePerSec`/`maxScore` là ngưỡng điểm hợp lý (chống gian lận cơ bản), `completeScore` là điểm tính là hoàn thành, `params` (≤2KB) gửi nguyên cho client. Bạn chỉ cần viết component game ở frontend.
 
 **Cách 2: viết plugin riêng (game cần luật hợp lệ phức tạp hơn).** Tạo **1 file** `server/src/games/<ten>.js` theo mẫu `tetris.js`. Server **tự nạp** mọi file trong thư mục này, không cần sửa `index.js` hay file nào khác. Nếu file sai định dạng, server báo lỗi rõ tên file ngay khi khởi động.
+
+Một số game đã có plugin + giao diện sẵn: `memorymatch` (Lật hình trí nhớ) và `flowfree` (Nối màu Flow Free với biến thể `square`, `bridge`, `hex`). Với `flowfree`, admin chọn `variant` trong options: `square` = lưới vuông 4 hướng, `bridge` = có ô cầu vượt cho phép hai đường khác màu cắt nhau, `hex` = lưới lục giác 6 hướng.
 
 ```js
 export default {
