@@ -1,0 +1,24 @@
+{
+  "name": "game-realtime-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Realtime server cho web game thi dau theo vong (1 phong, ~200 nguoi)",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js",
+    "test": "node --test",
+    "loadtest": "node scripts/loadtest.js"
+  },
+  "dependencies": {
+    "socket.io": "^4.8.1",
+    "pg": "^8.13.1",
+    "jose": "^5.9.6"
+  },
+  "devDependencies": {
+    "socket.io-client": "^4.8.1"
+  }
+}

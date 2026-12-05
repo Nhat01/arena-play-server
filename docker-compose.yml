@@ -1,0 +1,46 @@
+# Chay local: PostgreSQL + realtime server.
+#   docker compose up -d db          # chi chay Postgres, server chay bang `npm start` o may ban
+#   docker compose up -d --build     # chay ca Postgres lan server
+# Cau hinh qua file .env cung thu muc nay (xem .env.example). Khong co .env thi dung gia tri mac dinh ben duoi.
+# CHI DUNG CHO PHAT TRIEN: mat khau mac dinh rat yeu, tren production hay dung addon Postgres cua Northflank.
+
+services:
+   db:
+      image: postgres:16-alpine
+      restart: unless-stopped
+      environment:
+         POSTGRES_USER: ${POSTGRES_USER:-game}
+         POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-game}
+         POSTGRES_DB: ${POSTGRES_DB:-game}
+      ports:
+         - "127.0.0.1:${POSTGRES_PORT:-5432}:5432" # chi mo cho may ban, khong mo ra mang
+      volumes:
+         - pgdata:/var/lib/postgresql/data
+      healthcheck:
+         test:
+            ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+         interval: 5s
+         timeout: 3s
+         retries: 10
+
+   server:
+      build: .
+      restart: unless-stopped
+      depends_on:
+         db:
+            condition: service_healthy
+      ports:
+         - "${SERVER_PORT:-3000}:3000"
+      environment:
+         PORT: 3000
+         ADMIN_SECRET: ${ADMIN_SECRET:-doi-mat-khau-nay}
+         CLIENT_ORIGIN: ${CLIENT_ORIGIN:-http://localhost:5173}
+         DATABASE_URL: postgres://${POSTGRES_USER:-game}:${POSTGRES_PASSWORD:-game}@db:5432/${POSTGRES_DB:-game}
+         DATABASE_SSL: "false"
+         GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+         ADMIN_EMAILS: ${ADMIN_EMAILS:-}
+         QUICK_LOGIN: ${QUICK_LOGIN:-true}
+         MAX_ROOMS: ${MAX_ROOMS:-5}
+
+volumes:
+   pgdata:
