@@ -69,10 +69,10 @@ export async function createPgStore({ url, ssl }) {
          ON CONFLICT (google_sub) DO UPDATE
            SET email = EXCLUDED.email, email_verified = EXCLUDED.email_verified,
                name = EXCLUDED.name, avatar_url = EXCLUDED.avatar_url, last_seen_at = now()
-         RETURNING id`,
+         RETURNING id, avatar_url`,
         [u.sub, u.email ?? null, !!u.emailVerified, u.name, u.picture ?? null],
       );
-      return { id: String(r.rows[0].id) };
+      return { id: String(r.rows[0].id), avatarUrl: r.rows[0].avatar_url ?? null };
     },
 
     async upsertQuickUser(u) {
@@ -89,8 +89,10 @@ export async function createPgStore({ url, ssl }) {
 
     async findUserById(id) {
       if (!/^\d+$/.test(String(id ?? ''))) return null;
-      const r = await pool.query('SELECT id FROM users WHERE id = $1', [id]);
-      return r.rows[0] ? { id: String(r.rows[0].id) } : null;
+      const r = await pool.query('SELECT id, avatar_url FROM users WHERE id = $1', [id]);
+      return r.rows[0]
+        ? { id: String(r.rows[0].id), avatarUrl: r.rows[0].avatar_url ?? null }
+        : null;
     },
 
     async saveRoundResults(gameKey, rows) {

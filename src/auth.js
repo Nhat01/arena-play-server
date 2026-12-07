@@ -69,7 +69,7 @@ export async function createGoogleVerifier(clientId) {
 }
 
 /**
- * Chuyen thong tin dang nhap thanh `identity` { userId, name, email, phone, provider }.
+ * Chuyen thong tin dang nhap thanh `identity` { userId, name, email, phone, provider, avatarUrl }.
  * auth = { type: 'google', idToken } | { type: 'quick', name, email, phone } | { type: 'refresh', refreshToken }
  */
 export function createAuth({ store, config, verifyGoogle = null }) {
@@ -86,6 +86,7 @@ export function createAuth({ store, config, verifyGoogle = null }) {
           email: identity.email ?? null,
           phone: identity.phone ?? null,
           provider: identity.provider ?? 'quick',
+          avatarUrl: identity.avatarUrl ?? null,
           exp: Date.now() + REFRESH_TTL_MS,
         },
         secret,
@@ -99,6 +100,7 @@ export function createAuth({ store, config, verifyGoogle = null }) {
         const data = verifyToken(auth.refreshToken, secret);
         if (!data || data.kind !== 'refresh' || !data.userId) return fail('invalid_refresh_token');
         let userId = String(data.userId);
+        let avatarUrl = data.avatarUrl ?? null;
         if (store.findUserById) {
           const exists = await store.findUserById(userId);
           if (!exists) {
@@ -109,9 +111,12 @@ export function createAuth({ store, config, verifyGoogle = null }) {
                 phone: data.phone,
               });
               userId = u.id;
+              avatarUrl = null;
             } else {
               return fail('invalid_refresh_token');
             }
+          } else {
+            avatarUrl = exists.avatarUrl ?? avatarUrl;
           }
         }
         return {
@@ -122,6 +127,7 @@ export function createAuth({ store, config, verifyGoogle = null }) {
             email: data.email ?? null,
             phone: data.phone ?? null,
             provider: data.provider ?? 'quick',
+            avatarUrl,
           },
         };
       }
@@ -144,6 +150,7 @@ export function createAuth({ store, config, verifyGoogle = null }) {
             email: info.email,
             phone: null,
             provider: 'google',
+            avatarUrl: info.picture ?? u.avatarUrl ?? null,
           },
         };
       }
@@ -153,7 +160,7 @@ export function createAuth({ store, config, verifyGoogle = null }) {
         const v = validateQuick(auth, config.nameMaxLen);
         if (!v.ok) return v;
         const u = await store.upsertQuickUser(v.value);
-        return { ok: true, identity: { userId: u.id, ...v.value, provider: 'quick' } };
+        return { ok: true, identity: { userId: u.id, ...v.value, provider: 'quick', avatarUrl: null } };
       }
 
       return fail('auth_required');

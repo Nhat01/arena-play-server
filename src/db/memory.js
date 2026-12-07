@@ -18,8 +18,8 @@ export function createMemoryStore() {
         id = String(++seq);
         google.set(u.sub, id);
       }
-      users.set(id, { id, provider: 'google', ...u });
-      return { id };
+      users.set(id, { id, provider: 'google', ...u, avatarUrl: u.picture ?? null });
+      return { id, avatarUrl: u.picture ?? null };
     },
     async upsertQuickUser(u) {
       const key = `${u.email}|${u.phone}`;
@@ -28,11 +28,12 @@ export function createMemoryStore() {
         id = String(++seq);
         quick.set(key, id);
       }
-      users.set(id, { id, provider: 'quick', ...u });
-      return { id };
+      users.set(id, { id, provider: 'quick', ...u, avatarUrl: null });
+      return { id, avatarUrl: null };
     },
     async findUserById(id) {
-      return users.has(String(id)) ? { id: String(id) } : null;
+      const user = users.get(String(id));
+      return user ? { id: String(id), avatarUrl: user.avatarUrl ?? null } : null;
     },
     async saveRoundResults(gameKey, rows) {
       roundResults.push(...rows.map((r) => ({ gameKey, ...r })));

@@ -168,6 +168,9 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
 | `self signed certificate` | DB bắt buộc SSL (Neon luôn vậy) → `DATABASE_SSL=true` |
 | Mất phòng sau restart | `DATABASE_URL` trống (đang chạy RAM) — kiểm tra log `[db]` |
 | Phòng bị chia đôi | Chạy >1 instance; Render free chỉ 1 instance, không bật scaling |
+| Tab **Đăng nhập Google** bị mờ, bấm không được | Server chưa có `GOOGLE_CLIENT_ID` (ô `google` trong `auth:config` = `null`), hoặc frontend chưa nối đúng backend. Thêm biến ở Render rồi redeploy; xem mục 5 |
+| Bấm Google báo `origin_mismatch` / `403` / không hiện nút | Domain Vercel chưa có trong **Authorized JavaScript origins** (đúng scheme + host, không `/` cuối) |
+| Google báo *Access blocked* | OAuth consent screen đang **Testing**; thêm email người chơi vào **Test users** hoặc publish app |
 | Admin 404 | Sai `VITE_ADMIN_PATH`; SPA rewrite đã có trong `vercel.json` |
 | Trang tải ~1 phút lần đầu | Render free đang wake; bật keep-alive ping trước giờ chơi |
 | DB ngừng sau ~30 ngày | Đang dùng Render Postgres free; chuyển sang Neon |
