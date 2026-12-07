@@ -5,12 +5,7 @@ import { config } from "./config.js";
 import { RoomManager, normalizeCode } from "./rooms.js";
 import { listGames } from "./games/index.js";
 import { createStore } from "./db/index.js";
-import {
-   createAuth,
-   createGoogleVerifier,
-   signToken,
-   verifyToken,
-} from "./auth.js";
+import { createAdminAuth, createAuth, createGoogleVerifier } from "./auth.js";
 
 // ---------- HTTP (chi de health check) ----------
 let manager; // khoi tao ben duoi, http handler chi chay sau khi listen
@@ -88,55 +83,12 @@ const adminHash = sha(config.adminSecret);
 const checkSecret = (s) =>
    typeof s === "string" && timingSafeEqual(sha(s), adminHash);
 
-async function resolveGoogleAdmin(idToken) {
-   if (!verifyGoogle || !config.adminEmails.length) return null;
-   try {
-      const info = await verifyGoogle(idToken);
-      if (
-         info.emailVerified &&
-         !!info.email &&
-         config.adminEmails.includes(info.email.toLowerCase())
-      ) {
-         return info;
-      }
-      return null;
-   } catch {
-      return null;
-   }
-}
-
-// Admin token de tu dang nhap lai (dac biet sau khi dang nhap Google).
-// Token duoc ky bang authSecret nen chi dung duoc tren dung server nay.
-const ADMIN_TOKEN_TTL_MS = 30 * 24 * 3600 * 1000; // 30 ngay
-const adminTokenSecret = String(config.authSecret || config.adminSecret || "dev-secret");
-
-function issueAdminToken(info) {
-   return signToken(
-      {
-         kind: "admin",
-         provider: info?.provider ?? "secret",
-         email: info?.email ?? null,
-         name: info?.name ?? null,
-         exp: Date.now() + ADMIN_TOKEN_TTL_MS,
-      },
-      adminTokenSecret,
-   );
-}
-
-function verifyAdminToken(token) {
-   const data = verifyToken(token, adminTokenSecret);
-   if (!data || data.kind !== "admin") return null;
-   // Neu email admin Google da bi go khoi ADMIN_EMAILS thi huy token.
-   if (
-      data.provider === "google" &&
-      data.email &&
-      config.adminEmails.length &&
-      !config.adminEmails.includes(String(data.email).toLowerCase())
-   ) {
-      return null;
-   }
-   return data;
-}
+const { resolveGoogleAdmin, issueAdminToken, verifyAdminToken } =
+   createAdminAuth({
+      secret: config.authSecret || config.adminSecret,
+      adminEmails: config.adminEmails,
+      verifyGoogle,
+   });
 
 // ---------- Chong do ma phong / brute force mat khau admin theo IP ----------
 const abuseByIp = new Map(); // ip -> { badCodes, adminFails, resetAt }
@@ -423,7 +375,13 @@ io.on("connection", (socket) => {
       socket.data.isAdmin = true;
       socket.data.adminProvider = data.provider ?? "secret";
       socket.join("admins");
-      return { ok: true, games: listGames(), rooms: manager.list() };
+      return {
+         ok: true,
+         games: listGames(),
+         rooms: manager.list(),
+         provider: data.provider ?? "secret",
+         email: data.email ?? null,
+      };
    });
 
    handle(

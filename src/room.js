@@ -161,7 +161,7 @@ export class Room {
 
       this.timers = { start: null, end: null, early: null };
       this.tickHandle = null;
-      this.lastLobbySig = '';
+      this.lastLobbySig = "";
       this.markDirty();
    }
 
@@ -966,6 +966,9 @@ export class Room {
       p.eliminatedAt = null;
       p.fromRound = Math.min(p.fromRound, this.roundIndex + 1);
       this.log(`Admin hoi sinh ${p.name}`);
+      if (p.sessionId) {
+         this.net.sendToSession(p.sessionId, "state:sync", this.stateFor(p));
+      }
       this.markDirty();
       return { ok: true };
    }
