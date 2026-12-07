@@ -14,7 +14,7 @@ game-online/
       games/           Mỗi vòng là 1 plugin (21 game, tự động nạp từ thư mục này)
       shared/rng.js    RNG theo seed (copy sang frontend để cùng sinh 1 màn chơi)
     test/              Unit test cho Room (chạy không cần mạng)
-    scripts/loadtest.js  Giả lập 200 bot + admin
+    scripts/loadtest.js  Giả lập N bot: đăng nhập nhanh → vào phòng → chơi
   (../frontend/        <- frontend React + Vite, deploy Vercel)
 ```
 
@@ -25,8 +25,26 @@ cd server
 npm install
 ADMIN_SECRET=abc12345 CLIENT_ORIGIN='*' npm start     # http://localhost:3000/health
 npm test                                              # unit test
-node scripts/loadtest.js --bots 200 --secret abc12345 # test tải
+node scripts/loadtest.js --bots 100 --secret abc12345 # test tải (tự tạo phòng + tự chạy vòng)
+node scripts/loadtest.js --code 123456 --bots 100       # 100 bot vào phòng có sẵn
 ```
+
+Script load test mặc định giả lập **100 người chơi**: mỗi bot đăng nhập nhanh, kiểm tra mã phòng,
+vào phòng rồi gửi tiến độ/kết quả khi vòng bắt đầu. Khi tự tạo phòng, script cũng tự bấm bắt đầu
+2 vòng `tapfast` (15 giây/vòng) và in độ trễ join, lỗi và số sự kiện nhận được.
+
+Bot lấy `config` của vòng từ server, tự tính ngưỡng hoàn thành và gửi điểm theo đúng giới hạn
+chống gian lận (`maxScore`), nên có thể qua màn ở chế độ `completion` mà không bị flag:
+
+```bash
+node scripts/loadtest.js --bots 100 --game flowfree --pass-mode completion
+node scripts/loadtest.js --bots 100 --game tetris --pass-mode completion --options targetLines=30
+node scripts/loadtest.js --bots 100 --game minesweeper --pass-mode completion --complete-at 70
+```
+
+Chạy `node scripts/loadtest.js --help` để xem đầy đủ tùy chọn (`--rounds`, `--game`, `--duration`,
+`--concurrency`, `--options`, `--finish-at`, `--no-play`, ...). Với phòng admin đã cấu hình sẵn,
+dùng `--code <mã>`; bot sẽ đọc đúng game/config của từng vòng và chơi theo cấu hình đó.
 
 ## Triển khai production (Vercel + Render + PostgreSQL)
 
@@ -129,6 +147,9 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
   ```bash
   node scripts/loadtest.js --url https://<service>.onrender.com --bots 100 --secret <ADMIN_SECRET>
   ```
+
+  Nếu muốn test đúng phòng đang mở (không tạo phòng mới), dùng `--code <mã 6 số>` rồi bấm bắt
+  đầu vòng trên trang admin. Thêm `--wait 300` để script tự thoát sau 5 phút.
 
 ### 3. Vercel (frontend)
 
@@ -244,6 +265,7 @@ Có `DATABASE_URL` thì server dùng Postgres, không thì chạy bằng RAM (c�
 - Admin đăng nhập (`ADMIN_SECRET`, hoặc Google nếu email nằm trong `ADMIN_EMAILS`) rồi **tạo phòng**: `admin:createRoom { name?, code?, maxPlayers? }`. Không truyền `code` thì server sinh **mã 6 chữ số**; admin cũng có thể tự đặt mã đúng 6 chữ số, ví dụ `123456`. Mã được chuẩn hoá (bỏ khoảng trắng/dấu gạch, không phân biệt hoa thường) và phải khớp `^[0-9]{6}$`.
 - Mỗi phòng độc lập hoàn toàn: người chơi, vòng, điểm, bảng xếp hạng. Số phòng mở cùng lúc giới hạn bởi `MAX_ROOMS` (mặc định 5) để không quá tải gói free.
 - Admin chọn phòng cần điều khiển bằng `admin:select { code }`. Mọi lệnh admin sau đó áp dụng lên phòng đang chọn. `admin:closeRoom` đóng phòng và kick toàn bộ.
+- Khi admin lưu cấu hình vòng (`admin:setRounds`), server gửi `state:sync` cho người chơi nên danh sách vòng ở lobby/result cập nhật ngay, không cần F5 hay chờ đổi người.
 - **Người chơi phải có mã phòng và đăng nhập mới vào được.** Server không có phòng mặc định.
 - Dò mã: gửi sai mã 10 lần thì socket bị ngắt; đồng thời giới hạn số lần sai theo IP (`BAD_CODE_LIMIT_PER_IP`, mặc định 30 lần mỗi `ABUSE_WINDOW_MS` = 60 giây). Mã 6 chữ số có 10^6 tổ hợp, đủ cho phòng giải trí nhưng không nên dùng cho giải có giá trị cao nếu chưa bật thêm lớp xác thực.
 - Các phòng được lưu trong bảng `rooms` và tự khôi phục khi server khởi động lại.

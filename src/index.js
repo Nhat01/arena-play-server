@@ -5,7 +5,12 @@ import { config } from "./config.js";
 import { RoomManager, normalizeCode } from "./rooms.js";
 import { listGames } from "./games/index.js";
 import { createStore } from "./db/index.js";
-import { createAuth, createGoogleVerifier } from "./auth.js";
+import {
+   createAuth,
+   createGoogleVerifier,
+   signToken,
+   verifyToken,
+} from "./auth.js";
 
 // ---------- HTTP (chi de health check) ----------
 let manager; // khoi tao ben duoi, http handler chi chay sau khi listen
@@ -49,8 +54,15 @@ const makeNet = (code) => ({
    closeSession: (sid, reason) => {
       const s = io.sockets.sockets.get(sid);
       if (!s) return;
+      const code = s.data.roomCode;
+      // Chi tach khoi phong, KHONG ngat ket noi socket. Neu goi
+      // s.disconnect(true) thi client socket.io se khong tu ket noi lai
+      // (server chu dong ngat), nen nguoi bi kick/reset bi day ve lobby
+      // nhung hien "mat ket noi" va khong the dang nhap/vào phòng khác.
+      if (code) s.leave(`players:${code}`);
+      s.data.roomCode = null;
+      s.data.playerId = null;
       s.emit("session:closed", { reason });
-      s.disconnect(true);
    },
    hasAdmins: () =>
       (io.sockets.adapter.rooms.get(`admins:${code}`)?.size ?? 0) > 0,
@@ -76,18 +88,54 @@ const adminHash = sha(config.adminSecret);
 const checkSecret = (s) =>
    typeof s === "string" && timingSafeEqual(sha(s), adminHash);
 
-async function checkGoogleAdmin(idToken) {
-   if (!verifyGoogle || !config.adminEmails.length) return false;
+async function resolveGoogleAdmin(idToken) {
+   if (!verifyGoogle || !config.adminEmails.length) return null;
    try {
       const info = await verifyGoogle(idToken);
-      return (
+      if (
          info.emailVerified &&
          !!info.email &&
          config.adminEmails.includes(info.email.toLowerCase())
-      );
+      ) {
+         return info;
+      }
+      return null;
    } catch {
-      return false;
+      return null;
    }
+}
+
+// Admin token de tu dang nhap lai (dac biet sau khi dang nhap Google).
+// Token duoc ky bang authSecret nen chi dung duoc tren dung server nay.
+const ADMIN_TOKEN_TTL_MS = 30 * 24 * 3600 * 1000; // 30 ngay
+const adminTokenSecret = String(config.authSecret || config.adminSecret || "dev-secret");
+
+function issueAdminToken(info) {
+   return signToken(
+      {
+         kind: "admin",
+         provider: info?.provider ?? "secret",
+         email: info?.email ?? null,
+         name: info?.name ?? null,
+         exp: Date.now() + ADMIN_TOKEN_TTL_MS,
+      },
+      adminTokenSecret,
+   );
+}
+
+function verifyAdminToken(token) {
+   const data = verifyToken(token, adminTokenSecret);
+   if (!data || data.kind !== "admin") return null;
+   // Neu email admin Google da bi go khoi ADMIN_EMAILS thi huy token.
+   if (
+      data.provider === "google" &&
+      data.email &&
+      config.adminEmails.length &&
+      !config.adminEmails.includes(String(data.email).toLowerCase())
+   ) {
+      return null;
+   }
+   return data;
 }
 
 // ---------- Chong do ma phong / brute force mat khau admin theo IP ----------
@@ -347,15 +395,33 @@ io.on("connection", (socket) => {
 
    // ----- Admin: dang nhap va quan ly phong (luon bat buoc nhap mat khau hoac Google Admin) -----
    handle(socket, "admin:login", async (p) => {
-      const ok =
-         p?.auth?.type === "google"
-            ? await checkGoogleAdmin(p.auth.idToken)
-            : checkSecret(p?.secret);
-      if (!ok) {
+      let info = null;
+      if (p?.auth?.type === "google") {
+         info = await resolveGoogleAdmin(p.auth.idToken);
+      } else if (checkSecret(p?.secret)) {
+         info = { provider: "secret", email: null, name: "Admin" };
+      }
+      if (!info) {
          noteAdminFail(socket);
          return { ok: false, error: "wrong_credentials" };
       }
       socket.data.isAdmin = true;
+      socket.data.adminProvider = info.provider ?? "secret";
+      socket.join("admins");
+      return {
+         ok: true,
+         games: listGames(),
+         rooms: manager.list(),
+         adminToken: issueAdminToken(info),
+      };
+   });
+
+   // Tu dang nhap lai bang admin token da luu (Google/secret van con hieu luc).
+   handle(socket, "admin:resume", (p) => {
+      const data = verifyAdminToken(p?.adminToken);
+      if (!data) return { ok: false, error: "invalid_admin_token" };
+      socket.data.isAdmin = true;
+      socket.data.adminProvider = data.provider ?? "secret";
       socket.join("admins");
       return { ok: true, games: listGames(), rooms: manager.list() };
    });

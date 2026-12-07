@@ -639,7 +639,10 @@ export class Room {
       ];
       this.log(`Admin dat ${normalized.length} vong tiep theo`);
       this.saveSnapshot();
-      this.markDirty();
+      // Dong bo ngay danh sach vong moi cho nguoi choi (lobby/result).
+      // Neu chi markDirty thi lobby chi gui roster khi doi nguoi, nen plan moi
+      // se khong hien tren man hinh nguoi choi.
+      this.broadcastSync();
       return { ok: true };
    }
 
