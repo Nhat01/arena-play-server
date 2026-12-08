@@ -25,7 +25,11 @@ export default {
     return score >= config.safeCells;
   },
   maxScore(config, elapsedMs) {
-    // Flood-fill co the mo nhieu o cung luc trong 1 lan bam
-    return Math.min(config.safeCells, Math.floor(Math.max(0, elapsedMs) / 80) + 20);
+    // Flood-fill co the mo nhieu o cung luc trong 1 lan bam, nen nguong phai
+    // rong hon de khong chan oan diem hop le (truoc day +20/80ms qua chat).
+    return Math.min(
+      config.safeCells,
+      Math.floor(Math.max(0, elapsedMs) / 40) + 50,
+    );
   },
 };

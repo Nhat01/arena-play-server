@@ -29,6 +29,45 @@ function toScore(v) {
       : null;
 }
 
+/**
+ * Gioi han diem client gui len theo thoi gian da choi. Mot so game co the tang
+ * diem rat nhanh (flood-fill, combo...) nen diem vuot nguong nhung van thoa
+ * dieu kien hoan thanh thi phai duoc chap nhan, neu khong vong dau se khong
+ * the ket thuc som. Khi do chi giu nguong hoan thanh nho nhat de tranh diem
+ * phong dai (nhat la o che do pointsMode = "raw").
+ */
+function sanitizeSubmittedScore(game, config, payload, player, rawScore, elapsedMs) {
+   const cap = game.maxScore(config, elapsedMs);
+   if (rawScore <= cap) {
+      return { score: rawScore, cap, capped: false, complete: false };
+   }
+   const info = {
+      ...payload,
+      roundLines: payload?.lines ?? player?.roundLines,
+   };
+   const completeAt = (value) =>
+      typeof game.isComplete === "function" &&
+      game.isComplete(value, config, info);
+   if (!completeAt(rawScore)) {
+      return { score: cap, cap, capped: true, complete: false };
+   }
+   let score = cap;
+   if (!completeAt(cap) && !completeAt(0)) {
+      // Dieu kien hoan thanh phu thuoc diem (vd du so manh Jigsaw): tim nguong
+      // hoan thanh nho nhat. Voi game phu thuoc du lieu khac (Tetris lines),
+      // completeAt la hang so nen chi can giu cap theo thoi gian.
+      let lo = 0;
+      let hi = rawScore;
+      while (lo < hi) {
+         const mid = Math.floor((lo + hi) / 2);
+         if (completeAt(mid)) hi = mid;
+         else lo = mid + 1;
+      }
+      score = lo;
+   }
+   return { score, cap, capped: true, complete: true };
+}
+
 export function normalizeRound(raw) {
    if (!raw || typeof raw !== "object") throw new Error("invalid_round");
    const game = getGame(raw.game);
@@ -470,19 +509,40 @@ export class Room {
       if (score === null) return fail("invalid_score");
       const game = getGame(this.current.game);
       const elapsed = t - this.current.startAt;
-      if (score > game.maxScore(this.current.config, elapsed)) {
-         this.flagPlayer(
-            p,
-            "score_out_of_range",
-            `gui diem ${score} vuot nguong (progress)`,
+      const capped = sanitizeSubmittedScore(
+         game,
+         this.current.config,
+         payload,
+         p,
+         score,
+         elapsed,
+      );
+      if (capped.capped && !capped.complete) {
+         // Diem vuot nguong nhe co the chi la do do tre mang / toc do choi that
+         // (nhat la flood-fill): chi kep lai, khong flag de tranh chan oan.
+         // Chi flag khi diem bat kha thi (gap doi nguong tro len).
+         if (score > capped.cap * 2 + 20) {
+            this.flagPlayer(
+               p,
+               "score_out_of_range",
+               `gui diem ${score} vuot nguong (progress)`,
+            );
+            return fail("score_out_of_range");
+         }
+         this.log(
+            `Tien do vuot nguong nhe, da kep: ${p.name} (${score}/${capped.cap})`,
          );
-         return fail("score_out_of_range");
+      } else if (capped.capped) {
+         this.log(
+            `Tien do vuot nguong nhung da hoan thanh: ${p.name} (${score}/${capped.cap} -> ${capped.score})`,
+         );
       }
+      const effectiveScore = capped.score;
       // Kiem tra ca du lieu phu (vd: lines cua tetris) ngay trong progress,
       // tranh gui lines ao de duoc tinh hoan thanh som.
       if (game.extraValidate) {
          const bad = game.extraValidate(
-            { ...payload, score },
+            { ...payload, score: effectiveScore },
             this.current.config,
             elapsed,
          );
@@ -499,8 +559,8 @@ export class Room {
       ) {
          p.roundLines = lines;
       }
-      if (score > p.roundScore) {
-         p.roundScore = score;
+      if (effectiveScore > p.roundScore) {
+         p.roundScore = effectiveScore;
          p.roundScoreAt = t;
          this.afterScore(p, t);
       } else if (lines > 0) {
@@ -522,14 +582,39 @@ export class Room {
 
       const t = this.now();
       const elapsed = t - this.current.startAt;
-      const score = toScore(payload?.score);
-      if (score === null) return fail("invalid_score");
+      const rawScore = toScore(payload?.score);
+      if (rawScore === null) return fail("invalid_score");
       const game = getGame(this.current.game);
+
+      // maxScore chi de chan diem bat kha thi. Mot so game co the tang diem rat
+      // nhanh (vd Minesweeper flood-fill, combo...) nen khong duoc tu choi viec
+      // nop bai hop le, neu khong vong dau se khong the ket thuc som.
+      const capped = sanitizeSubmittedScore(
+         game,
+         this.current.config,
+         payload,
+         p,
+         rawScore,
+         elapsed,
+      );
+      const score = capped.score;
+      if (capped.capped && !capped.complete) {
+         this.log(
+            `Diem nop vuot nguong, da kep: ${p.name} (${rawScore}/${capped.cap})`,
+         );
+      } else if (capped.capped) {
+         this.log(
+            `Diem nop vuot nguong nhung da hoan thanh: ${p.name} (${rawScore}/${capped.cap} -> ${score})`,
+         );
+      }
+
       let bad = null;
-      if (score > game.maxScore(this.current.config, elapsed))
-         bad = "score_out_of_range";
-      else if (game.extraValidate)
-         bad = game.extraValidate(payload, this.current.config, elapsed);
+      if (game.extraValidate)
+         bad = game.extraValidate(
+            { ...payload, score },
+            this.current.config,
+            elapsed,
+         );
       if (bad) {
          this.flagPlayer(p, bad, `gui ket qua khong hop le (${bad})`);
          return fail(bad);
@@ -839,6 +924,7 @@ export class Room {
             return {
                rank: i + 1,
                name: p.name,
+               avatarUrl: p.avatarUrl ?? null,
                score: p.roundScore,
                points: h.points,
                timeMs: h.timeMs,
@@ -1179,6 +1265,7 @@ export class Room {
          .map((p, i) => ({
             rank: i + 1,
             name: p.name,
+            avatarUrl: p.avatarUrl ?? null,
             total: p.total,
             totalTimeMs: p.totalTimeMs ?? 0,
             status: p.status,
@@ -1345,6 +1432,7 @@ export class Room {
          players: list.map((p) => ({
             id: p.id,
             name: p.name,
+            avatarUrl: p.avatarUrl ?? null,
             connected: p.connected,
             status: p.status,
             total: p.total,

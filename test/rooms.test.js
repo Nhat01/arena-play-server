@@ -75,6 +75,21 @@ test('admin (host) vao choi duoc khi phong khoa/day; nguoi thuong thi khong', as
   assert.equal(room.adminSnapshot().players.find((p) => p.name === 'Admin').isHost, true);
 });
 
+test('avatar nguoi choi giong nhau o lobby va admin snapshot', async (t) => {
+  const { m } = makeManager();
+  t.after(() => m.destroy());
+  const room = m.create({ code: '777777' }).room;
+  const avatarUrl = 'https://example.com/avatar.png';
+  room.join({
+    identity: { ...ident('An'), avatarUrl },
+    sessionId: 's1',
+  });
+  const roster = room.lobbyRoster().find((p) => p.name === 'An');
+  const snap = room.adminSnapshot().players.find((p) => p.name === 'An');
+  assert.equal(roster.avatarUrl, avatarUrl);
+  assert.equal(snap.avatarUrl, roster.avatarUrl);
+});
+
 test('dong phong: kick het, khong tim thay nua, khong khoi phuc lai', async (t) => {
   const { m, store, sent } = makeManager();
   const room = m.create({ code: '444444' }).room;
