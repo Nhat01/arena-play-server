@@ -6,6 +6,7 @@ import { RoomManager, normalizeCode } from "./rooms.js";
 import { listGames } from "./games/index.js";
 import { createStore } from "./db/index.js";
 import { createAdminAuth, createAuth, createGoogleVerifier } from "./auth.js";
+import { createSpectateRelay } from "./spectate.js";
 
 // ---------- HTTP (chi de health check) ----------
 let manager; // khoi tao ben duoi, http handler chi chay sau khi listen
@@ -41,6 +42,8 @@ const io = new Server(httpServer, {
    pingTimeout: 30000,
 });
 
+let spectate = null; // khoi tao sau khi co manager, nhung closeSession can dung
+
 /** Moi phong co kenh rieng: players:<MA> va admins:<MA>. */
 const makeNet = (code) => ({
    sendToSession: (sid, ev, payload) => io.to(sid).emit(ev, payload),
@@ -55,12 +58,16 @@ const makeNet = (code) => ({
       // (server chu dong ngat), nen nguoi bi kick/reset bi day ve lobby
       // nhung hien "mat ket noi" va khong the dang nhap/vào phòng khác.
       if (code) s.leave(`players:${code}`);
+      spectate?.unwatch(s);
       s.data.roomCode = null;
       s.data.playerId = null;
       s.emit("session:closed", { reason });
    },
    hasAdmins: () =>
       (io.sockets.adapter.rooms.get(`admins:${code}`)?.size ?? 0) > 0,
+   // Cho biet socket cua mot nguoi choi co dang la admin hay khong (de cap quyen xem live).
+   isAdminSession: (sid) =>
+      !!io.sockets.sockets.get(sid)?.data?.isAdmin,
 });
 
 // ---------- DB, dang nhap, phong ----------
@@ -76,6 +83,17 @@ manager = new RoomManager({
    onChange: () => io.to("admins").emit("admin:rooms", manager.list()),
 });
 await manager.init();
+
+spectate = createSpectateRelay({
+   getRoom: (code) => manager.get(code),
+   sendToSession: (sid, ev, payload) => io.to(sid).emit(ev, payload),
+   sendToWatchers: (watchRoom, ev, payload) =>
+      io.to(watchRoom).emit(ev, payload),
+   joinWatchRoom: (s, watchRoom) => s.join(watchRoom),
+   leaveWatchRoom: (s, watchRoom) => s.leave(watchRoom),
+   adminOnly: config.spectateAdminOnly,
+   enabled: config.spectateLive,
+});
 
 // ---------- Tien ich ----------
 const sha = (s) => createHash("sha256").update(String(s)).digest();
@@ -290,6 +308,7 @@ io.on("connection", (socket) => {
       socket.data.roomCode = room.code;
       socket.data.playerId = player.id;
       socket.join(`players:${room.code}`);
+      spectate.syncTargetDemand(room.code, player);
       return {
          ok: true,
          reconnect: res.reconnect,
@@ -317,16 +336,43 @@ io.on("connection", (socket) => {
             error: "not_in_room",
          },
    );
-   handle(
-      socket,
-      "player:finish",
-      (p, s) =>
-         playerRoom(s)?.finish(s.data.playerId, p) ?? {
-            ok: false,
-            error: "not_in_room",
-         },
+   handle(socket, "player:finish", (p, s) => {
+      const res = playerRoom(s)?.finish(s.data.playerId, p) ?? {
+         ok: false,
+         error: "not_in_room",
+      };
+      if (res.ok && s.data.roomCode && s.data.playerId) {
+         spectate.clearTargetCache(s.data.roomCode, s.data.playerId);
+      }
+      return res;
+   });
+   handle(socket, "player:frame", (p, s) =>
+      spectate.relayFrame({
+         code: s.data.roomCode,
+         playerId: s.data.playerId,
+         image: p?.image,
+         ts: p?.ts,
+         sessionId: s.id,
+      }),
    );
+   handle(socket, "spectate:watch", (p, s) => {
+      const code =
+         s.data.roomCode ?? (s.data.isAdmin ? s.data.adminCode : null);
+      if (!code) return { ok: false, error: "not_in_room" };
+      return spectate.watch(s, {
+         code,
+         targetPlayerId: p?.targetPlayerId ?? null,
+      });
+   });
+   // Danh sach day du thi sinh cua vong (khong chi Top N) de khan gia chon.
+   handle(socket, "spectate:list", (_p, s) => {
+      const code =
+         s.data.roomCode ?? (s.data.isAdmin ? s.data.adminCode : null);
+      if (!code) return { ok: false, error: "not_in_room" };
+      return spectate.roster(code, s);
+   });
    handle(socket, "player:leave", (_p, s) => {
+      spectate.unwatch(s);
       const code = s.data.roomCode;
       const pid = s.data.playerId;
       if (!code || !pid) return { ok: true };
@@ -493,6 +539,7 @@ io.on("connection", (socket) => {
    );
 
    socket.on("disconnect", () => {
+      spectate.unwatch(socket);
       if (socket.data.playerId)
          manager
             .get(socket.data.roomCode)

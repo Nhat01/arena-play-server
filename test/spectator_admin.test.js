@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Room } from "../src/room.js";
 import { createAdminAuth } from "../src/auth.js";
+import { createSpectateRelay } from "../src/spectate.js";
 
 function setupRoom(overrides = {}) {
    const sent = [];
@@ -70,6 +71,7 @@ test("spectator state: eliminated player receives live leaderboard, eliminated_e
       bobState.leaderboard,
       "eliminated player should receive live leaderboard",
    );
+   assert.equal(bobState.leaderboard.top[0].id, alice.id);
    assert.equal(bobState.leaderboard.top[0].name, "Alice");
    assert.equal(bobState.leaderboard.top[0].progress, 60);
    assert.equal(bobState.leaderboard.stats.playing, 1);
@@ -176,4 +178,272 @@ test("Google Admin token persists provider=google, verifies allowlisted email, a
    });
    const deadToken = pastAuth.issueAdminToken(info);
    assert.equal(adminAuth.verifyAdminToken(deadToken), null);
+});
+
+test("spectate relay: sends on-demand signal, relays valid frames, rejects svg/oversized, and cleans up on unwatch", (t) => {
+   const { room, advance } = setupRoom();
+   t.after(() => room.destroy());
+   room.code = "123456";
+   room.setRounds([{ game: "tapfast", durationSec: 20 }]);
+
+   const alice = joinPlayer(room, "Alice", "sid-alice");
+   room.startNext();
+   advance(5000);
+   room.beginPlaying();
+
+   let nowMs = 1_000_000;
+   const sessionMsgs = [];
+   const watcherMsgs = [];
+   const joinedRooms = new Map();
+   const relay = createSpectateRelay({
+      getRoom: (code) => (code === room.code ? room : null),
+      sendToSession: (sid, ev, p) => sessionMsgs.push({ sid, ev, p }),
+      sendToWatchers: (watchRoom, ev, p) =>
+         watcherMsgs.push({ watchRoom, ev, p }),
+      joinWatchRoom: (s, r) => joinedRooms.set(s.id, r),
+      leaveWatchRoom: (s) => joinedRooms.delete(s.id),
+      now: () => nowMs,
+   });
+
+   // Watcher 1 watches Alice -> Alice gets active=true demand
+   const w1 = { id: "w1", data: { isAdmin: true } };
+   const res1 = relay.watch(w1, { code: room.code, targetPlayerId: alice.id });
+   assert.equal(res1.ok, true);
+   assert.equal(res1.watchers, 1);
+   assert.equal(joinedRooms.get("w1"), `spectate:123456:${alice.id}`);
+   assert.deepEqual(sessionMsgs.at(-1), {
+      sid: "sid-alice",
+      ev: "spectate:demand",
+      p: { active: true, watchers: 1 },
+   });
+
+   // Rejects SVG data URI (XSS prevention)
+   const svgRes = relay.relayFrame({
+      code: room.code,
+      playerId: alice.id,
+      image: "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+      ts: nowMs,
+      sessionId: "sid-alice",
+   });
+   assert.equal(svgRes.ok, false);
+   assert.equal(svgRes.error, "invalid_frame");
+
+   // Relays valid JPEG frame
+   const validImg = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ==";
+   const okRes = relay.relayFrame({
+      code: room.code,
+      playerId: alice.id,
+      image: validImg,
+      ts: nowMs,
+      sessionId: "sid-alice",
+   });
+   assert.equal(okRes.ok, true);
+   assert.equal(watcherMsgs.length, 1);
+   assert.equal(watcherMsgs[0].ev, "spectator:frame");
+   assert.equal(watcherMsgs[0].p.playerId, alice.id);
+   assert.equal(watcherMsgs[0].p.image, validImg);
+   assert.equal(watcherMsgs[0].p.mime, "image/jpeg");
+
+   // Roster exposes every participant (not only Top N) with stable player id
+   const roster = relay.roster(room.code);
+   assert.equal(roster.ok, true);
+   assert.equal(roster.players.length, 1);
+   assert.equal(roster.players[0].id, alice.id);
+   assert.equal(roster.players[0].rank, 1);
+
+   // An identical frame is not relayed again (saves bandwidth on static boards)
+   nowMs += 2000;
+   const beforeDup = watcherMsgs.length;
+   const dupRes = relay.relayFrame({
+      code: room.code,
+      playerId: alice.id,
+      image: validImg,
+      ts: nowMs,
+      sessionId: "sid-alice",
+   });
+   assert.equal(dupRes.ok, true);
+   assert.equal(dupRes.unchanged, true);
+   assert.equal(watcherMsgs.length, beforeDup);
+
+   // A player still competing in this round must not be able to spy on an opponent
+   const competitor = { id: "w-competitor", data: { playerId: alice.id } };
+   const spyRes = relay.watch(competitor, {
+      code: room.code,
+      targetPlayerId: alice.id,
+   });
+   assert.equal(spyRes.ok, false);
+   assert.equal(spyRes.error, "not_spectator");
+   assert.equal(joinedRooms.has("w-competitor"), false);
+   const spyRoster = relay.roster(room.code, competitor);
+   assert.equal(spyRoster.ok, false);
+   assert.equal(spyRoster.error, "not_spectator");
+
+   // A normal eliminated student cannot pull live frames (classroom projector is admin-only)
+   const student = { id: "w-student", data: {} };
+   const studentWatch = relay.watch(student, {
+      code: room.code,
+      targetPlayerId: alice.id,
+   });
+   assert.equal(studentWatch.ok, false);
+   assert.equal(studentWatch.error, "admin_only");
+   assert.equal(joinedRooms.has("w-student"), false);
+   // ...but they still get the full roster for the leaderboard/selection UI
+   const studentRoster = relay.roster(room.code, student);
+   assert.equal(studentRoster.ok, true);
+   assert.equal(studentRoster.players.length, 1);
+
+   // Watcher 2 joins immediately and receives cached frame
+   const w2 = { id: "w2", data: { isAdmin: true } };
+   relay.watch(w2, { code: room.code, targetPlayerId: alice.id });
+   assert.equal(
+      sessionMsgs.some(
+         (m) =>
+            m.sid === "w2" &&
+            m.ev === "spectator:frame" &&
+            m.p.image === validImg,
+      ),
+      true,
+   );
+
+   // Binary frames skip base64 overhead and are sniffed/validated by magic bytes
+   nowMs += 2000;
+   const jpegBytes = Buffer.from([
+      0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46,
+   ]);
+   const binRes = relay.relayFrame({
+      code: room.code,
+      playerId: alice.id,
+      image: jpegBytes,
+      ts: nowMs,
+      sessionId: "sid-alice",
+   });
+   assert.equal(binRes.ok, true);
+   assert.equal(watcherMsgs.at(-1).p.mime, "image/jpeg");
+   assert.equal(watcherMsgs.at(-1).p.image, jpegBytes);
+
+   // Oversized or non-image binary payloads are rejected
+   nowMs += 2000;
+   const tooBig = relay.relayFrame({
+      code: room.code,
+      playerId: alice.id,
+      image: Buffer.concat([jpegBytes, Buffer.alloc(81 * 1024)]),
+      ts: nowMs,
+      sessionId: "sid-alice",
+   });
+   assert.equal(tooBig.ok, false);
+   assert.equal(tooBig.error, "invalid_frame");
+
+   const notImage = relay.relayFrame({
+      code: room.code,
+      playerId: alice.id,
+      image: Buffer.from("<svg></svg>"),
+      ts: nowMs,
+      sessionId: "sid-alice",
+   });
+   assert.equal(notImage.ok, false);
+   assert.equal(notImage.error, "invalid_frame");
+
+   // Both unwatch -> Alice receives active=false demand
+   relay.unwatch(w1);
+   assert.equal(relay.watcherCount(room.code, alice.id), 1);
+   relay.unwatch(w2);
+   assert.equal(relay.watcherCount(room.code, alice.id), 0);
+   assert.deepEqual(sessionMsgs.at(-1), {
+      sid: "sid-alice",
+      ev: "spectate:demand",
+      p: { active: false, watchers: 0 },
+   });
+});
+
+test("live disabled: nobody can watch or stream and the relay ignores frames", (t) => {
+   const { room, advance } = setupRoom({ spectateLive: false });
+   t.after(() => room.destroy());
+   room.code = "654321";
+   room.setRounds([{ game: "tapfast", durationSec: 20 }]);
+
+   const alice = joinPlayer(room, "Alice", "sid-alice");
+   room.startNext();
+   advance(5000);
+   room.beginPlaying();
+
+   // `me`/`meView` must explicitly deny both watching and streaming.
+   const state = room.stateFor(alice);
+   assert.equal(state.me.canWatchLive, false);
+   assert.equal(state.me.canStreamLive, false);
+   assert.equal(state.me.liveEnabled, false);
+
+   const sessionMsgs = [];
+   const watcherMsgs = [];
+   const relay = createSpectateRelay({
+      getRoom: (code) => (code === room.code ? room : null),
+      sendToSession: (sid, ev, p) => sessionMsgs.push({ sid, ev, p }),
+      sendToWatchers: (watchRoom, ev, p) =>
+         watcherMsgs.push({ watchRoom, ev, p }),
+      adminOnly: false,
+      enabled: false,
+      now: () => 1_000_000,
+   });
+
+   const admin = { id: "w-admin", data: { isAdmin: true } };
+   const res = relay.watch(admin, {
+      code: room.code,
+      targetPlayerId: alice.id,
+   });
+   assert.equal(res.ok, false);
+   assert.equal(res.error, "live_disabled");
+   // No demand ping to the player, so their device never captures the screen.
+   assert.equal(sessionMsgs.length, 0);
+
+   const frameRes = relay.relayFrame({
+      code: room.code,
+      playerId: alice.id,
+      image: "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ==",
+      ts: 1_000_000,
+      sessionId: "sid-alice",
+   });
+   assert.equal(frameRes.ok, true);
+   assert.equal(frameRes.ignored, true);
+   assert.equal(watcherMsgs.length, 0);
+
+   // The leaderboard/roster path still works for students.
+   const roster = relay.roster(room.code);
+   assert.equal(roster.ok, true);
+   assert.equal(roster.players.length, 1);
+});
+
+test("big room: public leaderboard is throttled, but personal me updates every tick", (t) => {
+   const { room, sent, advance } = setupRoom({
+      bigRoomThreshold: 2,
+      bigRoomLeaderboardMs: 2000,
+   });
+   t.after(() => room.destroy());
+
+   room.setRounds([{ game: "tapfast", durationSec: 60 }]);
+   joinPlayer(room, "A", "s-a");
+   joinPlayer(room, "B", "s-b");
+   joinPlayer(room, "C", "s-c");
+
+   room.startNext();
+   advance(5000);
+   room.beginPlaying(); // emits the first leaderboard immediately
+   sent.length = 0;
+
+   // 2s since the last board -> public leaderboard goes out
+   advance(2000);
+   room.tick();
+   assert.equal(sent.filter((m) => m.ev === "leaderboard").length, 1);
+   assert.equal(sent.filter((m) => m.ev === "me").length, 3);
+
+   // Next tick (1s later): only personal `me` is sent
+   sent.length = 0;
+   advance(1000);
+   room.tick();
+   assert.equal(sent.filter((m) => m.ev === "leaderboard").length, 0);
+   assert.equal(sent.filter((m) => m.ev === "me").length, 3);
+
+   // 2s window elapsed again -> leaderboard resumes
+   sent.length = 0;
+   advance(1000);
+   room.tick();
+   assert.equal(sent.filter((m) => m.ev === "leaderboard").length, 1);
 });

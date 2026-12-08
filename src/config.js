@@ -41,6 +41,14 @@ export const config = {
    adminLoginLimitPerIp: num(process.env.ADMIN_LOGIN_LIMIT_PER_IP, 10),
    abuseWindowMs: num(process.env.ABUSE_WINDOW_MS, 60000),
    topN: num(process.env.TOP_N, 20),
+   // Phong dong: gui bang xep hang thua de tiet kiem bang thong (me van cap nhat moi tick).
+   bigRoomThreshold: num(process.env.BIG_ROOM_THRESHOLD, 40),
+   bigRoomLeaderboardMs: num(process.env.BIG_ROOM_LEADERBOARD_MS, 2000),
+   // TAM TAT xem man hinh truc tiep (chi xem bang diem/tien do).
+   // Bat lai bang SPECTATE_LIVE=true khi can.
+   spectateLive: process.env.SPECTATE_LIVE === "true",
+   // Khi bat live: mac dinh chi admin duoc xem; dat SPECTATE_ADMIN_ONLY=false de mo cho khan gia.
+   spectateAdminOnly: process.env.SPECTATE_ADMIN_ONLY !== "false",
    nameMaxLen: 24,
    snapshotMs: num(process.env.SNAPSHOT_MS, 5000), // chu ky luu snapshot phong vao DB
    // Database (de trong = chay bang RAM, mat du lieu khi restart)

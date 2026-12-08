@@ -1015,7 +1015,22 @@ export class Room {
 
    emitLeaderboard() {
       const ranked = this.rankedParticipants();
-      this.net.sendToPlayers("leaderboard", this.roundLeaderboard(ranked));
+      const now = this.now();
+      // Phong dong: bang xep hang cong khai gui thua (mac dinh 2s/lan) nhung
+      // so lieu ca nhan (`me`) van cap nhat moi tick de diem/tien do muot.
+      const threshold = this.cfg.bigRoomThreshold ?? 40;
+      const interval =
+         ranked.length > threshold ? this.cfg.bigRoomLeaderboardMs ?? 2000 : 0;
+      const roundIndex = this.current?.index ?? null;
+      if (
+         !interval ||
+         this.lastBoardRound !== roundIndex ||
+         now - (this.lastBoardAt ?? 0) >= interval
+      ) {
+         this.lastBoardAt = now;
+         this.lastBoardRound = roundIndex;
+         this.net.sendToPlayers("leaderboard", this.roundLeaderboard(ranked));
+      }
       ranked.forEach((p, i) => {
          if (!p.sessionId) return;
          const doneAt = p.completedAt ?? p.finishedAt;
@@ -1037,8 +1052,25 @@ export class Room {
                this.current.quota != null && this.current.passMode === "rank"
                   ? i + 1 <= this.current.quota
                   : null,
+            canWatchLive: this.canWatchLive(p),
+            canStreamLive: this.canStreamLive(p),
          });
       });
+   }
+
+   /** Admin duoc xem man hinh truc tiep; hoc sinh bi loai khong (mac dinh). */
+   canWatchLive(p) {
+      if (this.cfg.spectateLive === false) return false;
+      if (this.cfg.spectateAdminOnly === false) return true;
+      if (!p?.sessionId) return false;
+      return !!this.net.isAdminSession?.(p.sessionId) || !!p.isHost;
+   }
+
+   /** Chi thiet bi admin gui hinh len may chieu (ke ca khi mo cho ca lop xem). */
+   canStreamLive(p) {
+      if (this.cfg.spectateLive === false) return false;
+      if (!p?.sessionId) return false;
+      return !!this.net.isAdminSession?.(p.sessionId) || !!p.isHost;
    }
 
    // ---------- Thong ke ----------
@@ -1109,26 +1141,32 @@ export class Room {
    }
 
    roundLeaderboard(ranked = this.rankedParticipants()) {
-      const startAt = this.current?.startAt ?? 0;
       return {
          kind: "round",
          serverNow: this.now(),
          count: ranked.length,
          finishedCount: ranked.filter((p) => p.finished).length,
          stats: this.roundStats(ranked),
-         top: ranked.slice(0, this.cfg.topN).map((p, i) => {
-            const doneAt = p.completedAt ?? p.finishedAt;
-            return {
-               rank: i + 1,
-               name: p.name,
-               score: p.roundScore,
-               progress: Math.round((p.progress ?? 0) * 100),
-               finished: p.finished,
-               timeMs: doneAt != null ? Math.max(0, doneAt - startAt) : null,
-               status: this.playerRoundStatus(p),
-            };
-         }),
+         top: this.roundRoster(ranked).slice(0, this.cfg.topN),
       };
+   }
+
+   /** Toan bo thi sinh cua vong (id, hang, diem, tien do...) cho khan gia chon. */
+   roundRoster(ranked = this.rankedParticipants()) {
+      const startAt = this.current?.startAt ?? 0;
+      return ranked.map((p, i) => {
+         const doneAt = p.completedAt ?? p.finishedAt;
+         return {
+            id: p.id,
+            rank: i + 1,
+            name: p.name,
+            score: p.roundScore,
+            progress: Math.round((p.progress ?? 0) * 100),
+            finished: p.finished,
+            timeMs: doneAt != null ? Math.max(0, doneAt - startAt) : null,
+            status: this.playerRoundStatus(p),
+         };
+      });
    }
 
    totalRanked() {
@@ -1203,6 +1241,9 @@ export class Room {
          participating,
          roundStatus: this.playerRoundStatus(p),
          rank,
+         canWatchLive: this.canWatchLive(p),
+         canStreamLive: this.canStreamLive(p),
+         liveEnabled: this.cfg.spectateLive !== false,
       };
    }
 
