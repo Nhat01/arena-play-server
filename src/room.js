@@ -36,7 +36,14 @@ function toScore(v) {
  * the ket thuc som. Khi do chi giu nguong hoan thanh nho nhat de tranh diem
  * phong dai (nhat la o che do pointsMode = "raw").
  */
-function sanitizeSubmittedScore(game, config, payload, player, rawScore, elapsedMs) {
+function sanitizeSubmittedScore(
+   game,
+   config,
+   payload,
+   player,
+   rawScore,
+   elapsedMs,
+) {
    const cap = game.maxScore(config, elapsedMs);
    if (rawScore <= cap) {
       return { score: rawScore, cap, capped: false, complete: false };
@@ -123,15 +130,23 @@ function defaultRounds() {
    );
 }
 
-// Xep hang trong 1 vong: diem cao hon truoc; bang diem thi ai dat diem som hon thang.
-// Nguoi hoan thanh dung truoc (ai xong som hon xep tren), sau do theo diem.
+// Xep hang trong 1 vong:
+// 1. Nguoi da hoan thanh dung truoc (ai xong som hon xep tren)
+// 2. Diem cao hon truoc
+// 3. Bang diem thi tien do (%) cao hon xep tren
+// 4. Van bang nhau thi ai dat diem/tien do som hon xep tren
 const roundCompare = (a, b) => {
    if (!!a.completedAt !== !!b.completedAt) return a.completedAt ? -1 : 1;
    if (a.completedAt && b.completedAt && a.completedSeq !== b.completedSeq)
       return (a.completedSeq ?? 0) - (b.completedSeq ?? 0);
+   const pa = Math.round((a.progress ?? 0) * 100);
+   const pb = Math.round((b.progress ?? 0) * 100);
    return (
       b.roundScore - a.roundScore ||
+      pb - pa ||
+      (b.progress ?? 0) - (a.progress ?? 0) ||
       a.roundScoreAt - b.roundScoreAt ||
+      (a.roundProgressAt ?? 0) - (b.roundProgressAt ?? 0) ||
       a.id.localeCompare(b.id)
    );
 };
@@ -277,6 +292,7 @@ export class Room {
          p.connected = false;
          p.disconnectedAt = t;
          p.totalTimeMs = p.totalTimeMs ?? 0;
+         p.roundProgressAt = p.roundProgressAt ?? 0;
          p.avatarUrl = p.avatarUrl ?? null;
          p.flags = p.flags ?? 0;
          p.flagsTotal = p.flagsTotal ?? p.flags ?? 0;
@@ -409,6 +425,7 @@ export class Room {
          roundLines: 0,
          roundFailed: false,
          progress: 0,
+         roundProgressAt: 0,
          finished: false,
          flags: 0,
          flagsTotal: 0,
@@ -567,7 +584,11 @@ export class Room {
          this.afterScore(p, t);
       }
       const pr = Number(payload?.progress);
-      if (Number.isFinite(pr)) p.progress = clamp(pr, 0, 1);
+      if (Number.isFinite(pr)) {
+         const clamped = clamp(pr, 0, 1);
+         if (clamped !== (p.progress ?? 0)) p.roundProgressAt = t;
+         p.progress = clamped;
+      }
       this.markDirty();
       return { ok: true };
    }
@@ -783,6 +804,7 @@ export class Room {
          p.roundLines = 0;
          p.roundFailed = false;
          p.progress = 0;
+         p.roundProgressAt = 0;
          p.finished = false;
          p.flags = 0;
          p.lastFlag = null;
@@ -1015,6 +1037,7 @@ export class Room {
                roundLines: 0,
                roundFailed: false,
                progress: 0,
+               roundProgressAt: 0,
                finished: false,
                flags: 0,
                flagsTotal: 0,
@@ -1106,7 +1129,9 @@ export class Room {
       // so lieu ca nhan (`me`) van cap nhat moi tick de diem/tien do muot.
       const threshold = this.cfg.bigRoomThreshold ?? 40;
       const interval =
-         ranked.length > threshold ? this.cfg.bigRoomLeaderboardMs ?? 2000 : 0;
+         ranked.length > threshold
+            ? (this.cfg.bigRoomLeaderboardMs ?? 2000)
+            : 0;
       const roundIndex = this.current?.index ?? null;
       if (
          !interval ||
